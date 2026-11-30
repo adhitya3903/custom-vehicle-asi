@@ -34,6 +34,7 @@
 #include "game_sa/CTxdStore.h"
 #include "game_sa/CFileLoader.h"
 #include "game_sa/CStreaming.h"
+#include "game_sa/CPools.h"
 
 #include <windows.h>
 #if CV_ENABLE_DOWNLOAD
@@ -233,6 +234,15 @@ static int g_donorCount = 0;
 static ModelDef g_models[MAX_MODELS];
 static volatile LONG g_modelCount = 0;     // hanya model yang SUDAH SIAP yang dihitung
 static volatile LONG g_configReady = 0;
+struct MapRule
+{
+    int base;           // ID model kendaraan yang dibuat server (400-611)
+    char name[64];      // nama model custom yang dipakai untuk menggantinya
+};
+static const int MAX_RULES = 16;
+static MapRule g_rules[MAX_RULES];
+static int g_ruleCount = 0;
+
 static char g_baseUrl[512] = {0};
 static char g_cacheDir[MAX_PATH] = {0};
 
@@ -595,6 +605,33 @@ static void EnsureConfig()
         Log("KONFIG: MODE LOKAL.");
     }
 
+    // Aturan otomatis: Map=562:Skyline,411:infernus  (ID kendaraan di server : nama model custom)
+    {
+        char mbuf[512] = {0};
+        ReadIni("Map", mbuf, sizeof(mbuf));
+        char items[MAX_RULES][64];
+        int mn = 0;
+        ParseCsv(mbuf, items, MAX_RULES, mn);
+        for (int i = 0; i < mn; i++)
+        {
+            char* colon = strchr(items[i], ':');
+            if (!colon || !colon[1]) { Log("KONFIG: aturan Map '%s' tidak valid (format ID:nama), dilewati.", items[i]); continue; }
+            *colon = 0;
+            int base = atoi(items[i]);
+            if (base < 400 || base > 611) { Log("KONFIG: aturan Map: ID %d tidak valid (harus 400-611), dilewati.", base); continue; }
+            bool isDonor = false;
+            for (int j = 0; j < g_donorCount; j++) if (g_donors[j].id == base) isDonor = true;
+            if (isDonor) { Log("KONFIG: aturan Map: ID %d juga dipakai sebagai donor, dilewati.", base); continue; }
+            g_rules[g_ruleCount].base = base;
+            strncpy_s(g_rules[g_ruleCount].name, sizeof(g_rules[g_ruleCount].name), colon + 1, _TRUNCATE);
+            g_ruleCount++;
+        }
+        for (int i = 0; i < g_ruleCount; i++)
+            Log("KONFIG: aturan otomatis: kendaraan model %d -> custom '%s'", g_rules[i].base, g_rules[i].name);
+        if (g_ruleCount > 0)
+            Log("KONFIG: MODE OTOMATIS aktif (Map=). F11 dinonaktifkan.");
+    }
+
     Log("KONFIG: %d donor, %ld model siap.", g_donorCount, (long)g_modelCount);
     for (int i = 0; i < g_donorCount; i++)
         Log("KONFIG: donor[%d] = model %d kelas '%s'", i, g_donors[i].id, g_donors[i].cls[0] ? g_donors[i].cls : "(bebas)");
@@ -869,43 +906,51 @@ static void RemoveSwapAt(int i)
 }
 
 // Urutan tukar yang sudah terbukti: DeleteRwObject -> SetModelIndex -> SetupSuspensionLines.
-static bool PerformSwap(CVehicle* veh, int target)
+static bool PerformSwap(CVehicle* veh, int target, bool verbose = true)
 {
-    Log("SWAP: [1/5] pastikan model %d ter-load (status sebelum = %u)...", target, GetLoadState(target));
+    if (verbose) Log("SWAP: [1/5] pastikan model %d ter-load (status sebelum = %u)...", target, GetLoadState(target));
     if (!EnsureModelLoaded(target))
     {
         Log("SWAP: model %d tidak ter-load, DIBATALKAN. Kendaraan tidak disentuh.", target);
         return false;
     }
 
-    LogColInfo("SWAP target", target);
+    if (verbose) LogColInfo("SWAP target", target);
     if (GetColInfo(target).data == 0)
     {
-        Log("SWAP: colData model target KOSONG, DIBATALKAN.");
+        Log("SWAP: colData model %d KOSONG, DIBATALKAN.", target);
         return false;
     }
 
-    DumpNodes(veh, "SWAP node SEBELUM");
+    if (verbose) DumpNodes(veh, "SWAP node SEBELUM");
 
-    Log("SWAP: [2/5] DeleteRwObject...");
+    if (verbose) Log("SWAP: [2/5] DeleteRwObject...");
     veh->DeleteRwObject();
 
-    Log("SWAP: [3/5] SetModelIndex(%d)...", target);
+    if (verbose) Log("SWAP: [3/5] SetModelIndex(%d)...", target);
     veh->SetModelIndex(target);
 
-    Log("SWAP: [4/5] SetupSuspensionLines...");
+    if (verbose) Log("SWAP: [4/5] SetupSuspensionLines...");
     static_cast<CAutomobile*>(veh)->SetupSuspensionLines();
 
-    LogColInfo("SWAP target SESUDAH", target);
-    DumpNodes(veh, "SWAP node SESUDAH");
-    Log("SWAP: [5/5] selesai. m_nModelIndex = %d. Menunggu 5 frame...", (int)veh->m_nModelIndex);
-    g_framesToWatch = 5;
+    if (verbose)
+    {
+        LogColInfo("SWAP target SESUDAH", target);
+        DumpNodes(veh, "SWAP node SESUDAH");
+        Log("SWAP: [5/5] selesai. m_nModelIndex = %d. Menunggu 5 frame...", (int)veh->m_nModelIndex);
+        g_framesToWatch = 5;
+    }
     return true;
 }
 
 static void OnSwap()
 {
     if (!ConfigOk("TUKAR")) return;
+    if (g_ruleCount > 0)
+    {
+        Log("TUKAR: MODE OTOMATIS (Map=) aktif, F11 dinonaktifkan. Kosongkan Map= di INI untuk memakai F11.");
+        return;
+    }
 
     CVehicle* veh = FindPlayerVehicle(-1, false);
     if (!veh)
@@ -977,6 +1022,63 @@ static void OnSwap()
     LogPool();
 }
 
+// ---------------------------------------------------------------- mode otomatis (Map=)
+// Memindai semua kendaraan di sekitar (pool game) tiap ~0,5 detik. Kendaraan yang modelnya
+// sama dengan ID di aturan Map= diganti ke model custom. Karena kendaraan yang sudah diganti
+// berubah modelnya ke ID donor, ia tidak cocok aturan lagi; kalau game membuat ulang
+// kendaraan itu (model kembali ke ID asli), aturan berlaku lagi. Jadi tidak perlu catatan.
+static int FindModelByName(const char* name)
+{
+    for (int i = 0; i < (int)g_modelCount; i++)
+        if (_stricmp(g_models[i].name, name) == 0) return i;
+    return -1;
+}
+
+static void AutoApply()
+{
+    if (!g_configReady || g_ruleCount == 0) return;
+
+    static int frameCounter = 0;
+    if ((++frameCounter % 30) != 0) return;
+
+    auto pool = CPools::ms_pVehiclePool;
+    if (!pool) return;
+
+    static int loggedSwaps = 0;
+    int swappedThisTick = 0;
+    int size = pool->m_nSize;
+    for (int i = 0; i < size && swappedThisTick < 2; i++)
+    {
+        CVehicle* v = pool->GetAt(i);
+        if (!v) continue;
+
+        int model = (int)v->m_nModelIndex;
+        for (int r = 0; r < g_ruleCount; r++)
+        {
+            if (model != g_rules[r].base) continue;
+            if (!v->m_pRwObject) break;                    // belum selesai dibuat, coba lagi nanti
+
+            int modelIdx = FindModelByName(g_rules[r].name);
+            if (modelIdx < 0) break;                       // model custom belum siap / tidak ada
+
+            int slot = AcquireDonorFor(modelIdx);
+            if (slot < 0) break;
+
+            int target = g_donors[slot].id;
+            if (PerformSwap(v, target, false))
+            {
+                swappedThisTick++;
+                if (loggedSwaps < 50)
+                {
+                    loggedSwaps++;
+                    Log("AUTO: kendaraan %p model %d -> custom '%s' (donor %d)", (void*)v, model, g_rules[r].name, target);
+                }
+            }
+            break;
+        }
+    }
+}
+
 // ---------------------------------------------------------------- tes isolasi (model yang sama)
 static void OnSelfSwap()
 {
@@ -1033,6 +1135,8 @@ static void Pump(volatile LONG* counter, const char* name)
     if (InterlockedExchange(&g_pendSwap, 0)) OnSwap();
     if (InterlockedExchange(&g_pendSelf, 0)) OnSelfSwap();
     if (InterlockedExchange(&g_pendLoad, 0)) OnLoadCustom();
+
+    AutoApply();
 }
 
 static void OnGameProcess() { Pump(&g_cntProcess, "gameProcessEvent"); }
